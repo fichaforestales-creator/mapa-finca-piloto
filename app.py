@@ -329,6 +329,7 @@ def raster_png(uploaded_file, band=1, max_size=1600):
             if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
                 lo, hi = float(np.nanmin(data[valid])), float(np.nanmax(data[valid]) + 1e-6)
             scaled = np.clip((data - lo) / (hi - lo), 0, 1)
+            scaled = np.where(valid, scaled, 0.0)  # los NaN no pueden convertirse a índice entero
             # Paleta continua azul-verde-amarillo-rojo para hacer legibles las zonas críticas.
             stops = np.array([[35, 90, 170], [30, 160, 110], [245, 205, 60], [190, 35, 35]], dtype=np.float32)
             pos = scaled * (len(stops) - 1)
@@ -1154,9 +1155,16 @@ with tab_cosecha:
     st.divider()
     st.subheader("💰 Cuánto dinero se pierde en forraje verde y alimento seco")
     st.caption("La pérdida antes del ensilaje y la merma durante el ensilaje se muestran por separado para no contar dos veces la misma tonelada.")
+    # Precios de referencia para Santa Cruz de la Sierra (Bolivia), en bolivianos (Bs).
+    # Son valores iniciales editables: reemplázalos por la cotización local vigente.
+    # Base: heno en rollo ≈ Bs 1,1/kg (≈ Bs 1.100/t), ajustado a t de MS (÷ 0,88 de MS del heno);
+    # el verde se deriva con ~25 % de MS. Tipo de cambio oficial: Bs 6,96 por USD.
+    PRECIO_SECO_BS_REF = 1250
+    MS_VERDE_FRAC = 0.25
+    PRECIO_VERDE_BS_REF = int(round(PRECIO_SECO_BS_REF * MS_VERDE_FRAC / 10.0) * 10)
     p1, p2, p3 = st.columns(3)
-    precio_verde = p1.number_input("Precio del forraje verde (COP por tonelada)", min_value=0, value=0, step=10000, key="precio_verde")
-    precio_seco = p2.number_input("Precio del alimento seco (COP por tonelada MS)", min_value=0, value=0, step=10000, key="precio_seco")
+    precio_verde = p1.number_input("Precio del forraje verde (Bs por tonelada) · ref. Santa Cruz", min_value=0, value=PRECIO_VERDE_BS_REF, step=10, key="precio_verde_bs")
+    precio_seco = p2.number_input("Precio del alimento seco (Bs por tonelada MS) · ref. Santa Cruz", min_value=0, value=PRECIO_SECO_BS_REF, step=50, key="precio_seco_bs")
     merma_silo = p3.slider("Merma estimada del silo (%)", min_value=0, max_value=35, value=15, key="merma_silo")
     rows_perdida = []
     total_verde = total_seco = total_ms_base = 0.0
@@ -1179,8 +1187,8 @@ with tab_cosecha:
             "Lote": x["id"], "Área (ha)": x["ha"],
             "Forraje verde perdido (t)": round(verde, 2),
             "Alimento seco perdido (t MS)": round(seco, 2),
-            "Pérdida verde valorizada (COP)": round(verde * precio_verde),
-            "Pérdida seca valorizada (COP)": round(seco * precio_seco),
+            "Pérdida verde valorizada (Bs)": round(verde * precio_verde),
+            "Pérdida seca valorizada (Bs)": round(seco * precio_seco),
         })
     merma_ms = total_ms_base * merma_silo / 100.0
     valor_verde = total_verde * precio_verde
@@ -1190,12 +1198,13 @@ with tab_cosecha:
     q1.metric("Forraje verde perdido", f"{total_verde:,.1f} t")
     q2.metric("Alimento seco perdido", f"{total_seco:,.1f} t MS")
     q3.metric("Merma del silo estimada", f"{merma_ms:,.1f} t MS")
-    q4.metric("Valor económico calculado", f"COP {valor_verde + valor_seco + valor_merma:,.0f}" if precio_verde or precio_seco else "Ingresa precios")
+    q4.metric("Valor económico calculado", f"Bs {valor_verde + valor_seco + valor_merma:,.0f}" if precio_verde or precio_seco else "Ingresa precios")
+    st.caption(f"Valores en bolivianos (Bs), con precios de referencia de Santa Cruz de la Sierra. Equivale a ≈ USD {(valor_verde + valor_seco + valor_merma) / 6.96:,.0f} al tipo de cambio oficial de Bs 6,96/USD (el mercado paralelo puede diferir).")
     st.markdown("**Detalle económico por lote**")
     st.dataframe(pd.DataFrame(rows_perdida), use_container_width=True, hide_index=True)
     st.markdown("**Cómo se interpreta:** el forraje verde perdido es material que deja de cosecharse; el alimento seco perdido es materia seca que deja de estar disponible; la merma del silo es una estimación adicional aplicada a la materia seca cosechada. El 15 % inicial corresponde al supuesto de pérdida de ensilaje configurado en el script de cálculo, y puede ajustarse aquí.")
     if precio_verde == 0 and precio_seco == 0:
-        st.info("Los informes permiten calcular toneladas perdidas, pero el valor en pesos queda pendiente hasta ingresar los precios reales de compra o venta.")
+        st.info("Los informes permiten calcular toneladas perdidas, pero el valor en bolivianos queda pendiente hasta ingresar los precios reales de compra o venta en Santa Cruz.")
     st.download_button(
         "⬇️ Descargar valoración de pérdidas por lote",
         pd.DataFrame(rows_perdida).to_csv(index=False).encode("utf-8-sig"),
