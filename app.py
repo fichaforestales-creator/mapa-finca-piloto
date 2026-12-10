@@ -4,11 +4,31 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 import folium
+import io
+import base64
+import html
+import numpy as np
+import pydeck as pdk
+from PIL import Image
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.enums import TA_CENTER
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from folium.features import DivIcon
 from streamlit_folium import st_folium
 
+try:
+    import rasterio
+    from rasterio.warp import transform_bounds
+    RASTERIO_OK = True
+except Exception:
+    rasterio = None
+    transform_bounds = None
+    RASTERIO_OK = False
+
 st.set_page_config(
-    page_title="AgroInteligencia · Centro de Control v12.4.2",
+    page_title="AgroInteligencia · Centro de Control v13.0",
     page_icon="🌿",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -142,6 +162,193 @@ def centroide_lote(coords):
     ys = [p[1] for p in coords]
     return sum(ys) / len(ys), sum(xs) / len(xs)
 
+def texto_publico(valor, default="—"):
+    """Limpia tecnicismos internos y deja el informe en lenguaje cotidiano."""
+    s = clean_val(valor, default)
+    reemplazos = {
+        "Señal en el análisis de imágenes:": "Señal observada:",
+        "El análisis de imágenes ve": "En la imagen del lote se observa",
+        "análisis de imágenes": "imagen del lote",
+        "verdor": "nivel de verdor",
+        "verdor de hojas": "verdor de hojas",
+        "humedad superficial": "humedad superficial",
+        "VH": "respuesta de la vegetación",
+        "posición respecto al drenaje": "posición respecto al drenaje",
+        "ERA5-Land": "registro climático",
+        "imagen reciente": "imagen reciente",
+        "Cloud Score+": "filtro de calidad de imagen",
+    }
+    for a, b in reemplazos.items():
+        s = s.replace(a, b).replace(a.lower(), b)
+    return s
+
+
+def photo_interpretation(row, lot):
+    """Resumen legible de qué cobertura aparece dentro de cada lote."""
+    if not row:
+        return {
+            "titulo": "Fotointerpretación pendiente",
+            "detalle": "Aún no se ha cargado el informe de composición por lote.",
+            "clases": [],
+            "confianza": None,
+        }
+    clases = []
+    for nombre, keys, color in FI_GRUPOS:
+        fr = sum(num_val(row.get(k)) or 0.0 for k in keys)
+        if fr > 0.005:
+            clases.append({"nombre": nombre, "fraccion": fr, "porcentaje": fr * 100,
+                           "ha": fr * lot["ha"], "color": color})
+    clases.sort(key=lambda x: x["fraccion"], reverse=True)
+    if not clases:
+        return {
+            "titulo": "Fotointerpretación sin resultado",
+            "detalle": "El informe no contiene proporciones válidas para este lote.",
+            "clases": [],
+            "confianza": num_val(row.get("pmax")),
+        }
+    dominante = clases[0]
+    detalle = (f"En este lote predomina {dominante['nombre'].lower()} "
+               f"({dominante['porcentaje']:.1f} %, unas {dominante['ha']:.1f} ha).")
+    if len(clases) > 1:
+        segunda = clases[1]
+        detalle += (f" También aparece {segunda['nombre'].lower()} "
+                    f"({segunda['porcentaje']:.1f} %, unas {segunda['ha']:.1f} ha).")
+    detalle += " La distribución se calcula dentro del polígono del lote; revise en campo los bordes y las zonas mezcladas."
+    return {"titulo": f"Lo que se observa: {dominante['nombre']}",
+            "detalle": detalle, "clases": clases, "confianza": num_val(row.get("pmax"))}
+
+
+def nivel_sanitario_texto(row):
+    nivel = texto_publico(row.get("nivel"), "Sin evaluación")
+    if nivel.lower() == "verificar ya":
+        return "Atención prioritaria: visite el lote cuanto antes."
+    if nivel.lower() == "revisar esta semana":
+        return "Conviene revisar el lote durante esta semana."
+    if nivel.lower() == "condiciones favorables":
+        return "Hay condiciones que pueden favorecer problemas; todavía no confirma un ataque."
+    if nivel.lower() == "riesgo bajo":
+        return "No aparece una alerta sanitaria importante en este informe."
+    return f"Evaluación no concluyente: {nivel}."
+
+
+def amenaza_legible(valor):
+    nombres = {
+        "cogollero": "Gusano cogollero",
+        "salivazo": "Salivazo de los pastos",
+        "barrenador": "Barrenador del tallo",
+        "pulgon": "Pulgones",
+        "chicharrita": "Chicharrita",
+        "raquitismo_soca": "Raquitismo de la soca",
+        "tizon_hoja": "Tizón de la hoja",
+        "roya": "Roya",
+        "antracnosis": "Antracnosis",
+        "manchas_foliares": "Manchas en las hojas",
+        "pudricion_raiz": "Pudrición de raíces",
+        "nematodos": "Nematodos",
+        "acaro_rojo": "Ácaro rojo",
+    }
+    raw = clean_val(valor, "")
+    return nombres.get(raw.lower(), raw.replace("_", " ").capitalize())
+
+
+def crear_pdf_consolidado(df):
+    """Construye un informe PDF de lectura sencilla con una ficha resumida por lote."""
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=landscape(A4),
+        rightMargin=24, leftMargin=24, topMargin=26, bottomMargin=24,
+        title="Informe de lotes - AgroInteligencia",
+        author="AgroInteligencia",
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "TituloAgro", parent=styles["Title"], fontName="Helvetica-Bold",
+        fontSize=16, leading=19, alignment=TA_CENTER, textColor=colors.HexColor("#174a37"),
+    )
+    body_style = ParagraphStyle(
+        "CuerpoAgro", parent=styles["BodyText"], fontName="Helvetica",
+        fontSize=6.5, leading=8,
+    )
+    story = [
+        Paragraph("INFORME INTEGRAL DE LOS LOTES", title_style),
+        Spacer(1, 5),
+        Paragraph(
+            "Resumen para administración y recorridas de campo. Las alertas son señales para verificar; "
+            "no reemplazan la inspección directa de plantas, suelo y drenajes.",
+            styles["BodyText"],
+        ),
+        Spacer(1, 10),
+    ]
+    headers = ["Lote", "Área (ha)", "Estado", "Diagnóstico y acción", "Fotointerpretación", "Sanidad", "Agua"]
+    data = [headers]
+    for _, row in df.iterrows():
+        def p(v):
+            val = "—" if pd.isna(v) else str(v)
+            return Paragraph(html.escape(val).replace("\\n", "<br/>"), body_style)
+        data.append([
+            p(row.get("Lote")), p(f"{num_val(row.get('Área_ha')):.2f}" if num_val(row.get("Área_ha")) is not None else "—"),
+            p(row.get("Estado")), p(str(row.get("Diagnóstico", "")) + " | " + str(row.get("Qué_hacer", ""))),
+            p(row.get("Fotointerpretación")), p(row.get("Sanidad")), p(row.get("Encharcamiento")),
+        ])
+    table = Table(data, colWidths=[42, 42, 70, 190, 170, 105, 90], repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#174a37")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, 0), 7),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#cbd5d1")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f6f3")]),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(table)
+    doc.build(story)
+    return buffer.getvalue()
+
+
+def raster_png(uploaded_file, band=1, max_size=1600):
+    """Lee un GeoTIFF y devuelve PNG RGBA y límites geográficos para superponerlo."""
+    if not RASTERIO_OK:
+        raise RuntimeError("Falta rasterio. Instale las dependencias de requirements.txt.")
+    uploaded_file.seek(0)
+    with rasterio.MemoryFile(uploaded_file.read()) as memfile:
+        with memfile.open() as src:
+            if src.crs is None:
+                raise ValueError("El GeoTIFF no tiene sistema de coordenadas (CRS).")
+            b = max(1, min(int(band), src.count))
+            arr = src.read(b, out_shape=(min(src.height, max_size), min(src.width, max_size)),
+                           masked=True).astype("float32")
+            data = np.asarray(arr.filled(np.nan), dtype="float32")
+            valid = np.isfinite(data)
+            if not valid.any():
+                raise ValueError("La banda seleccionada no contiene píxeles válidos.")
+            lo, hi = np.nanpercentile(data[valid], [2, 98])
+            if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+                lo, hi = float(np.nanmin(data[valid])), float(np.nanmax(data[valid]) + 1e-6)
+            scaled = np.clip((data - lo) / (hi - lo), 0, 1)
+            # Paleta continua azul-verde-amarillo-rojo para hacer legibles las zonas críticas.
+            stops = np.array([[35, 90, 170], [30, 160, 110], [245, 205, 60], [190, 35, 35]], dtype=np.float32)
+            pos = scaled * (len(stops) - 1)
+            idx = np.minimum(pos.astype(int), len(stops) - 2)
+            frac = (pos - idx)[..., None]
+            rgb = stops[idx] * (1 - frac) + stops[idx + 1] * frac
+            rgba = np.dstack([rgb, np.where(valid, 205, 0)]).astype("uint8")
+            image = Image.fromarray(rgba, mode="RGBA")
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            west, south, east, north = transform_bounds(src.crs, "EPSG:4326", *src.bounds, densify_pts=21)
+            return base64.b64encode(buf.getvalue()).decode("ascii"), [[south, west], [north, east]], src.count, src.descriptions, (lo, hi)
+
+
+def raster_preview(uploaded_file, band=1):
+    """Devuelve una vista rápida del GeoTIFF para el panel de diagnóstico."""
+    png, bounds, count, descriptions, limits = raster_png(uploaded_file, band)
+    return png, bounds, count, descriptions, limits
+
+
 def identificar_csv(nombre, df):
     n = nombre.lower()
     cols = set(c.lower() for c in df.columns)
@@ -149,6 +356,8 @@ def identificar_csv(nombre, df):
         return "integral"
     if "forraje" in n or ("dndvi" in cols and "encharcamiento_actual" in cols):
         return "forraje"
+    if "fitosanidad_confirmaciones" in n or {"causa_real", "confirmado"}.issubset(cols):
+        return "confirmaciones"
     if "fitosanidad" in n or "amenaza_1" in cols:
         return "fito"
     if "notas_biomasa" in n or "fresco_t_ha_min" in cols:
@@ -161,17 +370,28 @@ def identificar_csv(nombre, df):
         return "proyeccion"
     if "candidatos" in n or ("clase_propuesta" in cols and "enlace" in cols):
         return "candidatos"
+    if "escenarios_gemelo" in n or "escenario" in cols:
+        return "escenarios"
+    if "reportes_campo" in n or {"tipo", "nota", "fecha"}.issubset(cols):
+        return "reportes_campo"
     return None
 
 # --- CARGA DE CSVs DE TASKS (UN SOLO CARGADOR MÚLTIPLE) ---
 with st.sidebar:
     st.header("📂 Cargar informes de Tasks")
-    st.caption("Arrastra aquí todos los CSV que exportaste desde Google Earth Engine (puedes seleccionar varios a la vez).")
+    st.caption("Arrastra aquí todos los informes CSV generados para los lotes (puedes seleccionar varios a la vez).")
     archivos = st.file_uploader(
-        "Seleccionar archivos CSV",
+        "Seleccionar informes CSV",
         type=["csv"],
         accept_multiple_files=True,
         key="csv_loader",
+    )
+    rasters = st.file_uploader(
+        "Cargar mapas de diagnóstico (GeoTIFF)",
+        type=["tif", "tiff"],
+        accept_multiple_files=True,
+        key="raster_loader",
+        help="Admite el raster de riesgo por píxel exportado desde el análisis de lotes. Se superpone sobre los polígonos.",
     )
     st.divider()
     st.caption("Predio: **MPENAL002617** · 970.91 ha registradas · 40 lotes calibrados.")
@@ -257,7 +477,7 @@ perdida_total_t = sum(num_val(x["rft"].get("perdida_t_humedo_centro_escenario"))
 
 # --- ENCABEZADO HERO ---
 n_csv = len(dfs)
-estado_datos = f"{n_csv} informe(s) de Tasks cargados" if n_csv else "Plano base calibrado (sube tus CSV en el menú lateral para ver métricas satelitales)"
+estado_datos = f"{n_csv} informe(s) de Tasks cargados" if n_csv else "Plano base calibrado (sube tus CSV en el menú lateral para ver métricas de imágeneses)"
 st.markdown(f"""
 <div class="hero-box">
   <div class="hero-sub">AgroInteligencia · Centro de Control (v12.4.2)</div>
@@ -303,17 +523,18 @@ if "lote_sel" not in st.session_state:
     st.session_state.lote_sel = "(Todos los lotes)"
 
 # --- PESTAÑAS PRINCIPALES DEL CENTRO DE CONTROL ---
-tab_mapa, tab_prioridad, tab_cosecha, tab_anios, tab_gemelo, tab_campo = st.tabs([
+tab_mapa, tab_3d, tab_prioridad, tab_cosecha, tab_anios, tab_gemelo, tab_campo = st.tabs([
     "📍 Mapa y Ficha del Lote",
+    "🧊 Lotes en 3D y Rasters",
     "🚨 Graves, Alertas y Muestreo",
     "🌾 Cosecha, Biomasa y Silo",
-    "📊 Años y Proyección 2027",
+    "📊 Años y Proyección",
     "🧪 Gemelo Digital",
     "📋 Campo y Candidatos",
 ])
 
 # ==============================================================================
-# TAB 1: MAPA SATELITAL ROTULADO + FICHA COMPLETA
+# TAB 1: MAPA DE LOTES + FICHA COMPLETA
 # ==============================================================================
 with tab_mapa:
     col_izq, col_der = st.columns([1.05, 1.45], gap="large")
@@ -323,7 +544,7 @@ with tab_mapa:
         with c_ctrl1:
             modo_color = st.radio(
                 "Capa de color",
-                ["Estado / Gravedad", "Cobertura del plano", "Solo Lotes Graves", "Sanidad"],
+                ["Estado / Gravedad", "Cobertura del plano", "Solo Lotes Graves", "Sanidad", "Vigor", "Encharcamiento"],
                 horizontal=True,
                 key="modo_color",
             )
@@ -346,24 +567,24 @@ with tab_mapa:
 
         m = folium.Map(location=[center_lat, center_lon], zoom_start=zoom_start, tiles=None, control_scale=True)
 
-        # Imagen satelital por defecto (igual que en GEE)
+        # Imagen aérea de referencia
         folium.TileLayer(
             tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-            attr="Google Satellite Hybrid",
-            name="Satélite (Google Híbrido)",
+            attr="Imagen base",
+            name="Imagen base (Google)",
             overlay=False,
             control=True,
             show=True,
         ).add_to(m)
         folium.TileLayer(
             tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-            attr="Esri World Imagery",
-            name="Satélite (Esri)",
+            attr="Imagen base",
+            name="Imagen base (Esri)",
             overlay=False,
             control=True,
             show=False,
         ).add_to(m)
-        folium.TileLayer("OpenStreetMap", name="Mapa Vial (OSM)", overlay=False, control=True, show=False).add_to(m)
+        folium.TileLayer("OpenStreetMap", name="Mapa de referencia (OSM)", overlay=False, control=True, show=False).add_to(m)
 
         for x in lotes_enriq:
             if modo_color == "Cobertura del plano":
@@ -374,8 +595,22 @@ with tab_mapa:
                 fill_op = 0.68 if x["grave"] else 0.12
             elif modo_color == "Sanidad":
                 niv = clean_val(x["rft"].get("nivel"), "sin datos de clima suficientes").lower()
-                col = COLOR_NIVEL_FITO.get(niv, "#9e9e9e")
-                fill_op = 0.52
+                sen = num_val(x["rft"].get("senal_1"))
+                if sen is not None and sen >= 0.30:
+                    col = "#b71c1c" if niv in ("verificar ya", "revisar esta semana") else "#ef6c00"
+                else:
+                    col = COLOR_NIVEL_FITO.get(niv, "#9e9e9e")
+                fill_op = 0.62
+            elif modo_color == "Vigor":
+                caida = num_val(x["rf"].get("px_caida"))
+                col = "#b71c1c" if caida is not None and caida >= 0.25 else ("#f9a825" if caida is not None and caida >= 0.10 else "#2e7d32")
+                fill_op = 0.62
+            elif modo_color == "Encharcamiento":
+                agua = clean_val(x["rf"].get("encharcamiento_actual"), "").lower()
+                pix = num_val(x["rf"].get("px_humedo_bajo"))
+                crit = ("probable" in agua) or (pix is not None and pix >= 0.15)
+                col = "#1565c0" if crit else ("#80cbc4" if "señal" in agua else "#9e9e9e")
+                fill_op = 0.62
             else:
                 col = COLOR_ESTADO.get(x["estado"], "#1e88e5")
                 fill_op = 0.50
@@ -387,7 +622,15 @@ with tab_mapa:
                 fill_op = min(fill_op, 0.22)
 
             coords_latlon = [[p[1], p[0]] for p in x["c"]]
-            tip = f"<b>Lote {x['id']}</b> · {x['ha']:.2f} ha<br>Cobertura: {x['cob']}<br>Estado: {x['estado']}"
+            amenaza_tip = amenaza_legible(x["rft"].get("amenaza_1"))
+            senal_tip = num_val(x["rft"].get("senal_1"))
+            vigor_tip = num_val(x["rf"].get("px_caida"))
+            agua_tip = clean_val(x["rf"].get("encharcamiento_actual"))
+            tip = (f"<b>Lote {x['id']}</b> · {x['ha']:.2f} ha<br>Cobertura: {x['cob']}<br>Estado: {x['estado']}"
+                   f"<br>Sanidad: {amenaza_tip if amenaza_tip else 'Sin alerta principal'}"
+                   f"<br>Señal sanitaria: {f'{senal_tip*100:.0f} %' if senal_tip is not None else 'Sin dato'}"
+                   f"<br>Caída de vigor: {f'{vigor_tip*100:.1f} %' if vigor_tip is not None else 'Sin dato'}"
+                   f"<br>Agua: {agua_tip}")
             folium.Polygon(
                 locations=coords_latlon,
                 color=borde_col,
@@ -414,7 +657,24 @@ with tab_mapa:
                     ),
                 ).add_to(m)
 
-        # Capa opcional de candidatos de foto-intérprete
+        # Capa raster del diagnóstico: queda georreferenciada sobre los polígonos del lote.
+        if rasters:
+            try:
+                raster_sel = rasters[0]
+                png64, raster_bounds, _, _, _ = raster_png(raster_sel, band=1)
+                folium.raster_layers.ImageOverlay(
+                    image=f"data:image/png;base64,{png64}",
+                    bounds=raster_bounds,
+                    opacity=0.58,
+                    name=f"Diagnóstico por píxel · {raster_sel.name} · banda 1",
+                    interactive=True,
+                    cross_origin=False,
+                    zindex=2,
+                ).add_to(m)
+            except Exception as exc:
+                st.warning(f"No se pudo superponer el GeoTIFF {rasters[0].name}: {exc}")
+
+        # Capa opcional de candidatos de fotointerpretación
         if "candidatos" in dfs and not dfs["candidatos"].empty:
             fg_cand = folium.FeatureGroup(name="Candidatos a etiquetar (Foto-intérprete)", show=False)
             for _, row in dfs["candidatos"].head(250).iterrows():
@@ -443,8 +703,8 @@ with tab_mapa:
 
         # Leyenda compacta bajo el mapa
         st.caption(
-            "Colores Estado: 🔴 Lote Grave · 🟡 Con Problemas · 🟢 Sano · 🔵 Plano Base | "
-            "Haz clic en un lote del mapa o elígelo a la izquierda."
+            "Capas: Sanidad = alerta por lote; Vigor = proporción con caída de verdor; Encharcamiento = señal de humedad acumulada. "
+            "El raster muestra la distribución dentro del polígono cuando está cargado."
         )
 
     with col_izq:
@@ -485,10 +745,23 @@ with tab_mapa:
                 if clean_val(rft.get("via_grave"), "") != "":
                     st.error(f"**Vía de gravedad:** {clean_val(rft.get('via_grave'))}")
                 if clean_val(rf.get("discrepancia_plano"), "") != "":
-                    st.warning(f"**Plano vs Satélite:** {clean_val(rf.get('discrepancia_plano'))}")
+                    st.warning(f"**Diferencia entre el plano y lo observado:** {clean_val(rf.get('discrepancia_plano'))}")
 
-                probs = clean_val(ri.get("problemas"), "")
-                recs = clean_val(ri.get("recomendaciones"), "")
+                # Fotointerpretación obligatoria en la ficha: qué cobertura aparece y dónde revisar.
+                foto = photo_interpretation(lote["rc"], lote)
+                st.markdown("#### 📷 Fotointerpretación del lote")
+                st.info(foto["detalle"])
+                if foto["clases"]:
+                    st.dataframe(pd.DataFrame([{
+                        "Cobertura observada": c["nombre"],
+                        "Porcentaje": round(c["porcentaje"], 1),
+                        "Área aproximada (ha)": round(c["ha"], 2),
+                    } for c in foto["clases"]]), use_container_width=True, hide_index=True)
+                if foto["confianza"] is not None:
+                    st.caption(f"Seguridad de la clasificación: {foto['confianza'] * 100:.0f} %.")
+
+                probs = texto_publico(ri.get("problemas"), "")
+                recs = texto_publico(ri.get("recomendaciones"), "")
                 if probs:
                     st.markdown("**Problemas detectados:**")
                     for p in probs.split(" | "):
@@ -501,6 +774,20 @@ with tab_mapa:
                     for r in recs.split(" | "):
                         st.markdown(f"- {r}")
 
+                # Resaltar la ubicación y el tipo de señal de vigor bajo.
+                vigor_estado = texto_publico(rf.get("riesgo_perdida") or ri.get("estado"), "")
+                vigor_ha = num_val(rf.get("ha_afectadas") or ri.get("ha_afectadas"))
+                vigor_pct = num_val(rf.get("px_caida") or rft.get("px_caida"))
+                st.markdown("#### 🌱 Vigor y zonas débiles")
+                if vigor_estado:
+                    st.write(f"**Estado del vigor:** {vigor_estado}.")
+                if vigor_ha is not None:
+                    st.write(f"**Superficie con señal de menor vigor:** aproximadamente {vigor_ha:.2f} ha.")
+                if vigor_pct is not None:
+                    st.write(f"**Proporción de píxeles con caída de vigor:** {vigor_pct * 100:.1f} %.")
+                if foto["clases"]:
+                    st.caption("La fotointerpretación anterior permite ubicar si la zona débil coincide con caña, pasto, rastrojo, bosque, suelo descubierto o agua. Use el mapa raster para localizar los parches dentro del polígono.")
+
                 pf_pct = num_val(rft.get("perdida_follaje_pct"))
                 if pf_pct is not None:
                     pv_min = num_val(rft.get("perdida_t_humedo_min"))
@@ -511,12 +798,12 @@ with tab_mapa:
                 inf_tec = clean_val(ri.get("informe_tecnico"), "")
                 if inf_tec:
                     with st.expander("📄 Ver informe técnico completo del lote"):
-                        st.text(inf_tec)
+                        st.text(texto_publico(inf_tec))
 
             with t_comp:
                 rc = lote["rc"]
                 if not rc:
-                    st.info("Carga `fotointerprete_composicion_por_lote.csv` para ver el desglose píxel a píxel (10 m).")
+                    st.info("Carga `fotointerprete_composicion_por_lote.csv` para ver qué cobertura se observa dentro de este lote.")
                 else:
                     vals = []
                     for nombre_g, keys_g, color_g in FI_GRUPOS:
@@ -524,6 +811,13 @@ with tab_mapa:
                         vals.append((nombre_g, s_frac, color_g))
                     tot_f = sum(v[1] for v in vals)
                     if tot_f > 0:
+                        ranking_foto = sorted(
+                            [(nombre_g, s_frac, color_g) for nombre_g, s_frac, color_g in vals if s_frac > 0.005],
+                            key=lambda z: z[1], reverse=True
+                        )
+                        if ranking_foto:
+                            dominante_foto = ranking_foto[0]
+                            st.info(f"En este lote se observa principalmente **{dominante_foto[0].lower()}**. La zona secundaria y los parches mezclados se muestran en el desglose de abajo.")
                         for nombre_g, s_frac, color_g in vals:
                             pct_g = 100.0 * s_frac / tot_f
                             ha_g = (s_frac / tot_f) * lote["ha"]
@@ -572,25 +866,37 @@ with tab_mapa:
             with t_san:
                 rft = lote["rft"]
                 if not rft:
-                    st.info("Carga `fitosanidad_lotes.csv` para ver condiciones compatibles de plagas, enfermedades y clima.")
+                    st.info("Carga `fitosanidad_lotes.csv` para ver alertas de plagas, enfermedades y condiciones que las favorecen.")
                 else:
+                    foto_san = photo_interpretation(lote["rc"], lote)
+                    st.markdown("#### 📷 Fotointerpretación asociada a sanidad")
+                    st.info(foto_san["detalle"])
                     niv = clean_val(rft.get("nivel"))
-                    st.markdown(f"**Nivel sanitario:** `{niv.upper()}`")
+                    st.markdown(f"**Estado de sanidad:** {nivel_sanitario_texto(rft)}")
+                    st.caption("La señal sanitaria de este informe corresponde al lote completo. El archivo de sanidad de la versión 6.9 no entrega coordenadas de cada planta atacada; por eso el mapa resalta el lote con señal y no inventa puntos exactos de ataque.")
                     for i in (1, 2, 3):
                         am = clean_val(rft.get(f"amenaza_{i}"), "")
                         nv = clean_val(rft.get(f"nivel_{i}"), "")
                         if am:
-                            st.markdown(f"- **{am}**: {nv}")
+                            sen = num_val(rft.get(f"senal_{i}"))
+                            fav = num_val(rft.get(f"favorabilidad_{i}"))
+                            nombre = amenaza_legible(am)
+                            if sen is not None and sen >= 0.30:
+                                st.warning(f"**{nombre} — {nv}:** hay una señal en parte del lote compatible con este problema ({sen*100:.0f} %). Localice el parche y revise hojas, tallos y base de las plantas.")
+                            elif fav is not None and fav >= 0.45:
+                                st.info(f"**{nombre} — {nv}:** el ambiente puede favorecerlo ({fav*100:.0f} %), pero no hay señal clara de daño. Confirme caminando el lote.")
+                            else:
+                                st.markdown(f"- **{nombre}**: {texto_publico(nv)}")
                     desc = clean_val(rft.get("descartar_primero"), "")
                     if desc:
-                        st.caption(f"Descartar primero: {desc}")
+                        st.caption(f"Antes de atribuir el daño a una plaga, descarte: {texto_publico(desc)}")
                     tm, hr, ll = num_val(rft.get("t_media")), num_val(rft.get("hr_media")), num_val(rft.get("lluvia_mm"))
                     if tm is not None:
                         st.caption(f"Clima reciente: T° media {tm:.1f} °C · HR {hr:.0f} % · Lluvia {ll:.1f} mm")
                     inf_s = clean_val(rft.get("informe_sanidad"), "")
                     if inf_s:
                         with st.expander("📋 Ver detalle sanitario completo"):
-                            st.text(inf_s)
+                            st.text(texto_publico(inf_s))
 
             with t_hist:
                 df_an = dfs.get("anios")
@@ -598,19 +904,139 @@ with tab_mapa:
                 if df_an is not None and not df_an.empty:
                     sub_a = df_an[df_an["lote"].astype(str) == lote["id"]].sort_values("anio")
                     if not sub_a.empty:
-                        st.markdown("**Evolución anual del vigor (NDVI medio):**")
+                        st.markdown("**Evolución anual del verdor medio:**")
                         chart_df = sub_a[["anio", "ndvi_medio"]].dropna().set_index("anio")
                         if not chart_df.empty:
                             st.line_chart(chart_df, height=200)
-                        st.dataframe(sub_a[["anio", "ndvi_medio", "cortes_detectados", "episodios_exceso_agua", "clase_probable"]], use_container_width=True, hide_index=True)
+                        st.dataframe(sub_a[["anio", "ndvi_medio", "cortes_detectados", "episodios_exceso_agua", "clase_probable"]].rename(columns={
+                            "anio": "Año", "ndvi_medio": "Verdor medio", "cortes_detectados": "Cortes detectados",
+                            "episodios_exceso_agua": "Episodios de exceso de agua", "clase_probable": "Cobertura probable"
+                        }), use_container_width=True, hide_index=True)
                 else:
-                    st.info("Carga `comparacion_anios_lotes_*.csv` para ver la serie 2018–2026 de este lote.")
+                    st.info("Carga `comparacion_anios_lotes_*.csv` para ver cómo ha cambiado el lote entre 2018 y 2026.")
 
                 if df_pr is not None and not df_pr.empty:
                     sub_p = df_pr[(df_pr["lote"].astype(str) == lote["id"]) & (df_pr["indicador"] == "ndvi")]
                     if not sub_p.empty:
-                        st.markdown("**Proyección / Cierre NDVI:**")
-                        st.dataframe(sub_p[["tipo", "anio", "valor", "desde", "hasta", "error_medio_retroprueba", "confianza"]], use_container_width=True, hide_index=True)
+                        st.markdown("**Proyección del verdor:**")
+                        proy_lote = sub_p[["tipo", "anio", "indicador", "valor", "desde", "hasta", "error_medio_retroprueba", "confianza"]].copy()
+                        proy_lote["indicador"] = proy_lote["indicador"].replace({"ndvi": "Verdor"})
+                        st.dataframe(proy_lote.rename(columns={
+                            "tipo": "Tipo de proyección", "anio": "Año", "indicador": "Indicador",
+                            "valor": "Valor estimado", "desde": "Límite inferior", "hasta": "Límite superior",
+                            "error_medio_retroprueba": "Error medio de comprobación", "confianza": "Confianza"
+                        }), use_container_width=True, hide_index=True)
+
+# ==============================================================================
+# TAB 2: LOTES EN 3D Y RASTERS DE DIAGNÓSTICO
+# ==============================================================================
+with tab_3d:
+    st.subheader("🧊 Vista tridimensional de los lotes")
+    st.caption("Cada polígono se levanta en 3D. La altura representa la intensidad relativa de atención del lote (no es una medición topográfica).")
+    modo_3d = st.selectbox(
+        "Qué representa la altura",
+        ["Prioridad general", "Riesgo sanitario", "Pérdida de follaje", "Encharcamiento"],
+        key="modo_3d",
+    )
+    datos_3d = []
+    for x in lotes_enriq:
+        rft, rf, ri = x["rft"], x["rf"], x["ri"]
+        san = clean_val(rft.get("nivel"), "").lower()
+        san_score = {"verificar ya": 4, "revisar esta semana": 3,
+                     "condiciones favorables": 2, "riesgo bajo": 1}.get(san, 0)
+        perd = num_val(rft.get("perdida_follaje_pct")) or 0.0
+        enchar = clean_val(rf.get("encharcamiento_actual"), "").lower()
+        agua_score = 3 if "probable" in enchar or "alto" in enchar else (1 if "señal" in enchar else 0)
+        if modo_3d == "Riesgo sanitario":
+            score = san_score / 4
+        elif modo_3d == "Pérdida de follaje":
+            score = min(1.0, perd / 100.0)
+        elif modo_3d == "Encharcamiento":
+            score = agua_score / 3
+        else:
+            score = 1.0 if x["grave"] else (0.65 if x["estado"] == "CON PROBLEMAS" else 0.15)
+        altura = int(40 + 360 * score)
+        color = [220, 45, 45, 190] if score >= 0.70 else ([245, 170, 40, 185] if score >= 0.35 else [45, 150, 85, 170])
+        datos_3d.append({
+            "lote": x["id"], "polygon": [[p[0], p[1]] for p in x["c"]],
+            "elevacion": altura, "color": color,
+            "tooltip": f"Lote {x['id']} · {x['ha']:.2f} ha · {x['estado']}",
+        })
+    if datos_3d:
+        centro_lat = sum(x["lat"] for x in lotes_enriq) / len(lotes_enriq)
+        centro_lon = sum(x["lon"] for x in lotes_enriq) / len(lotes_enriq)
+        layer = pdk.Layer(
+            "PolygonLayer", data=datos_3d, get_polygon="polygon",
+            get_elevation="elevacion", get_fill_color="color",
+            get_line_color=[245, 245, 245, 220], line_width_min_pixels=1,
+            extruded=True, wireframe=True, pickable=True, auto_highlight=True,
+        )
+        view = pdk.ViewState(latitude=centro_lat, longitude=centro_lon, zoom=12.8,
+                             pitch=55, bearing=-18, min_pitch=35, max_pitch=70)
+        st.pydeck_chart(pdk.Deck(
+            layers=[layer], initial_view_state=view,
+            map_style="https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+            tooltip={"text": "{tooltip}"},
+        ), use_container_width=True, height=650)
+        st.caption("Verde = atención baja · Amarillo = atención media · Rojo = atención alta. La extrusión es una representación visual del diagnóstico, no una altura del terreno.")
+    else:
+        st.warning("No hay polígonos de lotes disponibles.")
+
+    st.divider()
+    st.subheader("🗺️ Ubicación de las zonas afectadas dentro del lote")
+    if not rasters:
+        st.info("Carga el GeoTIFF `forraje_v6_6_riesgo_pixel.tif`. En el script GEE, la exportación de este raster viene apagada (`EXPORTAR_RASTER = false`); el archivo solo aparece después de activar esa opción y ejecutar la tarea correspondiente.")
+    elif not RASTERIO_OK:
+        st.error("Para leer y superponer GeoTIFF se requiere rasterio. Está incluido en requirements.txt.")
+    else:
+        raster_names = [r.name for r in rasters]
+        raster_name = st.selectbox("Raster cargado", raster_names, key="raster_sel")
+        raster_file = next(r for r in rasters if r.name == raster_name)
+        try:
+            raster_file.seek(0)
+            with rasterio.MemoryFile(raster_file.read()) as memfile:
+                with memfile.open() as src:
+                    st.caption(f"Raster: {src.width} × {src.height} píxeles · {src.count} banda(s) · CRS: {src.crs}")
+                    descriptions = list(src.descriptions or [])
+                    nombres_bandas_riesgo = {
+                        1: "Riesgo combinado (varias señales)",
+                        2: "Zonas con menor vigor",
+                        3: "Posible estrés de las hojas",
+                        4: "Posibles charcos en partes bajas",
+                        5: "Cambios en la vegetación",
+                    }
+                    es_raster_riesgo = "forraje_v6_6_riesgo_pixel" in raster_name.lower()
+                    band_labels = [
+                        (nombres_bandas_riesgo.get(i + 1, f"Banda {i+1}") if es_raster_riesgo
+                         else f"Banda {i+1}") +
+                        (f" · {descriptions[i]}" if i < len(descriptions) and descriptions[i] else "")
+                        for i in range(src.count)
+                    ]
+                    band_label = st.selectbox("Capa / banda a mostrar", band_labels, key=f"band_{raster_name}")
+                    band_idx = band_labels.index(band_label) + 1
+            png64, bounds, count, descs, limits = raster_preview(raster_file, band_idx)
+            st.caption(f"Rango de valores mostrado: {limits[0]:.3f} a {limits[1]:.3f}. La capa se dibuja en su posición real.")
+            raster_map = folium.Map(
+                location=[sum(x["lat"] for x in lotes_enriq) / len(lotes_enriq),
+                          sum(x["lon"] for x in lotes_enriq) / len(lotes_enriq)],
+                zoom_start=13, tiles="OpenStreetMap", control_scale=True,
+            )
+            folium.raster_layers.ImageOverlay(
+                image=f"data:image/png;base64,{png64}", bounds=bounds,
+                opacity=0.70, name=band_label, interactive=True,
+                cross_origin=False, zindex=2,
+            ).add_to(raster_map)
+            for x in lotes_enriq:
+                folium.Polygon(
+                    [[p[1], p[0]] for p in x["c"]],
+                    color="#263238", weight=1.2, fill=False,
+                    tooltip=f"Lote {x['id']} · {x['ha']:.1f} ha",
+                ).add_to(raster_map)
+                folium.Marker([x["lat"], x["lon"]], tooltip=x["id"]).add_to(raster_map)
+            folium.LayerControl(collapsed=False).add_to(raster_map)
+            st_folium(raster_map, height=600, use_container_width=True, key="mapa_raster_diagnostico")
+        except Exception as exc:
+            st.error(f"No se pudo leer el raster: {exc}")
 
 # ==============================================================================
 # TAB 2: GRAVES, ALERTAS Y MUESTREO INTELIGENTE
@@ -625,10 +1051,11 @@ with tab_prioridad:
         else:
             df_g = pd.DataFrame([{
                 "Lote": x["id"], "ha": x["ha"],
-                "Vía": clean_val(x["rft"].get("via_grave")),
-                "Pérdida %": clean_val(x["rft"].get("perdida_follaje_pct")),
+                "Motivo de gravedad": texto_publico(x["rft"].get("via_grave")),
+                "Pérdida de follaje (%)": clean_val(x["rft"].get("perdida_follaje_pct")),
             } for x in graves_list])
-            st.dataframe(df_g, use_container_width=True, hide_index=True)
+            st.dataframe(df_g.rename(columns={"Lote": "Lote", "ha": "Área (ha)", "Vía": "Motivo de gravedad", "Pérdida %": "Pérdida de follaje (%)"}),
+                     use_container_width=True, hide_index=True)
 
         st.subheader("💧 Lotes a replantear por encharcamiento")
         rep_list = [x for x in lotes_enriq if es_si(x["ri"].get("reformular"))]
@@ -661,6 +1088,44 @@ with tab_prioridad:
         df_m = pd.DataFrame(muestreo).sort_values("Prioridad", ascending=False).head(10)
         st.dataframe(df_m, use_container_width=True, hide_index=True)
 
+    st.divider()
+    st.subheader("📚 Estado de todos los informes cargados")
+    catalogo_informes = {
+        "integral": "Informe integral por lote: diagnóstico, gravedad, acciones y ventana de corte.",
+        "forraje": "Vigor, humedad, encharcamiento, tránsito y riesgo por lote.",
+        "fito": "Sanidad: amenazas, nivel, señales compatibles, clima y pérdida.",
+        "biomasa": "Forraje fresco, materia seca, rangos y pérdidas.",
+        "composicion": "Fotointerpretación: cobertura y proporciones por lote.",
+        "anios": "Comparación histórica anual.",
+        "proyeccion": "Proyección y error de retroprueba.",
+        "candidatos": "Puntos dudosos para revisión de fotointerpretación.",
+        "escenarios": "Escenarios del simulador.",
+        "reportes_campo": "Anotaciones y verificaciones de campo.",
+        "confirmaciones": "Confirmaciones sanitarias para mejorar el diagnóstico.",
+        "raster riesgo": "GeoTIFF por píxel: caída de vigor, humedad en zonas bajas y respuesta del terreno.",
+        "fotointerprete_mapa": "Mapa clasificado por píxel; el script lo guarda como Asset si se configura FI.asset_salida.",
+        "fotointerprete_lotes": "Tabla de polígonos para el foto-intérprete; el script la guarda como Asset.",
+    }
+    estado_rep = []
+    for key, descripcion in catalogo_informes.items():
+        df_rep = dfs.get(key)
+        if key == "raster riesgo":
+            estado = "Cargado" if rasters else "Pendiente de GeoTIFF"
+            n_reg = len(rasters) if rasters else 0
+        elif key in ("fotointerprete_mapa", "fotointerprete_lotes"):
+            estado = "Se genera como Asset en GEE; no es un CSV de Drive"
+            n_reg = 0
+        else:
+            estado = "Cargado" if df_rep is not None and not df_rep.empty else "Pendiente"
+            n_reg = len(df_rep) if df_rep is not None else 0
+        estado_rep.append({
+            "Informe": key,
+            "Estado": estado,
+            "Registros": n_reg,
+            "Contenido": descripcion,
+        })
+    st.dataframe(pd.DataFrame(estado_rep), use_container_width=True, hide_index=True)
+
 # ==============================================================================
 # TAB 3: COSECHA, BIOMASA Y SILO
 # ==============================================================================
@@ -686,28 +1151,82 @@ with tab_cosecha:
             })
         st.dataframe(pd.DataFrame(rows_c), use_container_width=True, hide_index=True)
 
+    st.divider()
+    st.subheader("💰 Cuánto dinero se pierde en forraje verde y alimento seco")
+    st.caption("La pérdida antes del ensilaje y la merma durante el ensilaje se muestran por separado para no contar dos veces la misma tonelada.")
+    p1, p2, p3 = st.columns(3)
+    precio_verde = p1.number_input("Precio del forraje verde (COP por tonelada)", min_value=0, value=0, step=10000, key="precio_verde")
+    precio_seco = p2.number_input("Precio del alimento seco (COP por tonelada MS)", min_value=0, value=0, step=10000, key="precio_seco")
+    merma_silo = p3.slider("Merma estimada del silo (%)", min_value=0, max_value=35, value=15, key="merma_silo")
+    rows_perdida = []
+    total_verde = total_seco = total_ms_base = 0.0
+    for x in lotes_enriq:
+        rft, rb = x["rft"], x["rb"]
+        verde = num_val(rft.get("perdida_t_humedo"))
+        seco = num_val(rft.get("perdida_t_seco"))
+        if verde is None and rb:
+            verde = num_val(rb.get("perdida_fresco_t"))
+        if seco is None and rb:
+            seco = num_val(rb.get("perdida_ms_t"))
+        verde = verde or 0.0
+        seco = seco or 0.0
+        ms = num_val(rb.get("ms_t_lote")) if rb else None
+        ms = ms or 0.0
+        total_verde += verde
+        total_seco += seco
+        total_ms_base += ms
+        rows_perdida.append({
+            "Lote": x["id"], "Área (ha)": x["ha"],
+            "Forraje verde perdido (t)": round(verde, 2),
+            "Alimento seco perdido (t MS)": round(seco, 2),
+            "Pérdida verde valorizada (COP)": round(verde * precio_verde),
+            "Pérdida seca valorizada (COP)": round(seco * precio_seco),
+        })
+    merma_ms = total_ms_base * merma_silo / 100.0
+    valor_verde = total_verde * precio_verde
+    valor_seco = total_seco * precio_seco
+    valor_merma = merma_ms * precio_seco
+    q1, q2, q3, q4 = st.columns(4)
+    q1.metric("Forraje verde perdido", f"{total_verde:,.1f} t")
+    q2.metric("Alimento seco perdido", f"{total_seco:,.1f} t MS")
+    q3.metric("Merma del silo estimada", f"{merma_ms:,.1f} t MS")
+    q4.metric("Valor económico calculado", f"COP {valor_verde + valor_seco + valor_merma:,.0f}" if precio_verde or precio_seco else "Ingresa precios")
+    st.markdown("**Detalle económico por lote**")
+    st.dataframe(pd.DataFrame(rows_perdida), use_container_width=True, hide_index=True)
+    st.markdown("**Cómo se interpreta:** el forraje verde perdido es material que deja de cosecharse; el alimento seco perdido es materia seca que deja de estar disponible; la merma del silo es una estimación adicional aplicada a la materia seca cosechada. El 15 % inicial corresponde al supuesto de pérdida de ensilaje configurado en el script de cálculo, y puede ajustarse aquí.")
+    if precio_verde == 0 and precio_seco == 0:
+        st.info("Los informes permiten calcular toneladas perdidas, pero el valor en pesos queda pendiente hasta ingresar los precios reales de compra o venta.")
+    st.download_button(
+        "⬇️ Descargar valoración de pérdidas por lote",
+        pd.DataFrame(rows_perdida).to_csv(index=False).encode("utf-8-sig"),
+        file_name="perdidas_verde_seco_por_lote.csv",
+        mime="text/csv",
+    )
+
 # ==============================================================================
 # TAB 4: COMPARACIÓN ENTRE AÑOS Y PROYECCIÓN 2027
 # ==============================================================================
 with tab_anios:
     df_an = dfs.get("anios")
     if df_an is None or df_an.empty:
-        st.info("Carga `comparacion_anios_lotes_*.csv` y `proyeccion_lotes_*.csv` para ver el análisis histórico 2018–2026.")
+        st.info("Carga los informes de comparación anual y proyección para ver la evolución histórica del predio.")
     else:
-        st.subheader("📊 Comparación histórica de vigor (NDVI medio por año)")
+        st.subheader("📊 Comparación histórica del vigor por año")
         res_an = df_an.groupby("anio", as_index=False).agg(
-            ndvi_medio=("ndvi_medio", "mean"),
+            verdor_medio=("ndvi_medio", "mean"),
             cortes_totales=("cortes_detectados", "sum"),
             lluvia_mm=("lluvia_anual_mm", "mean"),
         ).sort_values("anio")
         c_a1, c_a2 = st.columns(2)
         with c_a1:
-            st.markdown("**NDVI medio de la finca por año**")
-            st.line_chart(res_an.set_index("anio")[["ndvi_medio"]])
+            st.markdown("**Verdor medio de la finca por año**")
+            st.line_chart(res_an.set_index("anio")[["verdor_medio"]])
         with c_a2:
-            st.markdown("**Lluvia anual media (mm, CHIRPS)**")
+            st.markdown("**Lluvia anual media (mm)**")
             st.bar_chart(res_an.set_index("anio")[["lluvia_mm"]])
-        st.dataframe(res_an, use_container_width=True, hide_index=True)
+        st.dataframe(res_an.rename(columns={"anio": "Año", "verdor_medio": "Verdor medio",
+                                              "cortes_totales": "Cortes registrados", "lluvia_mm": "Lluvia (mm)"}),
+                     use_container_width=True, hide_index=True)
 
 # ==============================================================================
 # TAB 5: GEMELO DIGITAL (SIMULADOR DE ESCENARIOS)
@@ -787,3 +1306,43 @@ with tab_campo:
             st.info("Carga `fotointerprete_candidatos_para_etiquetar.csv` para ver los puntos dudosos con enlace directo a Google Maps.")
         else:
             st.dataframe(df_cand.head(100), use_container_width=True, hide_index=True)
+
+# ==============================================================================
+# INFORME CONSOLIDADO PARA LECTURA NO TÉCNICA
+# ==============================================================================
+with st.expander("📄 Descargar informe consolidado de todos los lotes", expanded=False):
+    consolidado = []
+    for x in lotes_enriq:
+        foto = photo_interpretation(x["rc"], x)
+        consolidado.append({
+            "Lote": x["id"], "Área_ha": x["ha"], "Cultivo": x["especie"],
+            "Estado": x["estado"], "Diagnóstico": texto_publico(x["ri"].get("problemas")),
+            "Qué_hacer": texto_publico(x["ri"].get("recomendaciones")),
+            "Fotointerpretación": foto["detalle"],
+            "Sanidad": nivel_sanitario_texto(x["rft"]),
+            "Amenaza_1": amenaza_legible(x["rft"].get("amenaza_1")),
+            "Nivel_amenaza_1": texto_publico(x["rft"].get("nivel_1")),
+            "Señal_ataque_1": num_val(x["rft"].get("senal_1")),
+            "Vigor": texto_publico(x["rf"].get("riesgo_perdida")),
+            "Encharcamiento": texto_publico(x["rf"].get("encharcamiento_actual")),
+            "Forraje_verde_perdido_t": num_val(x["rft"].get("perdida_t_humedo")),
+            "Materia_seca_perdida_t": num_val(x["rft"].get("perdida_t_seco")),
+            "Forraje_fresco_t_ha_min": num_val(x["rb"].get("fresco_t_ha_min")),
+            "Forraje_fresco_t_ha_max": num_val(x["rb"].get("fresco_t_ha_max")),
+            "Materia_seca_t_lote_min": num_val(x["rb"].get("ms_t_lote_min")),
+            "Materia_seca_t_lote_max": num_val(x["rb"].get("ms_t_lote_max")),
+        })
+    df_consolidado = pd.DataFrame(consolidado)
+    st.dataframe(df_consolidado, use_container_width=True, hide_index=True)
+    st.download_button(
+        "⬇️ Descargar informe integral legible (CSV)",
+        df_consolidado.to_csv(index=False).encode("utf-8-sig"),
+        file_name="informe_integral_lotes_lectura_sencilla.csv",
+        mime="text/csv",
+    )
+    st.download_button(
+        "📄 Descargar informe integral en PDF",
+        crear_pdf_consolidado(df_consolidado),
+        file_name="informe_integral_lotes_lectura_sencilla.pdf",
+        mime="application/pdf",
+    )
